@@ -85,10 +85,12 @@ class BaseMlflowSpanProcessor(SimpleSpanProcessor):
         Args:
             span: An OpenTelemetry ReadableSpan object that is ended.
         """
-        # Processing the trace only when the root span is found.
         if span._parent is not None:
+            # Non-root span: forward to exporter for incremental export.
+            super().on_end(span)
             return
 
+        # Root span: finalize trace metadata, then forward to exporter.
         trace_id = get_otel_attribute(span, SpanAttributeKey.REQUEST_ID)
         with self._trace_manager.get_trace(trace_id) as trace:
             if trace is None:

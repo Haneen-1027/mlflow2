@@ -1,14 +1,19 @@
+from __future__ import annotations
+
 import contextlib
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Generator, Sequence
+from typing import TYPE_CHECKING, Generator, Sequence
 
 from mlflow.entities import LiveSpan, Trace, TraceData, TraceInfo
 from mlflow.entities.model_registry import PromptVersion
 from mlflow.environment_variables import MLFLOW_TRACE_TIMEOUT_SECONDS
 from mlflow.tracing.utils.timeout import get_trace_cache_with_timeout
 from mlflow.tracing.utils.truncation import set_request_response_preview
+
+if TYPE_CHECKING:
+    from mlflow.entities.span import Span
 
 _logger = logging.getLogger(__name__)
 
@@ -20,6 +25,14 @@ class _Trace:
     info: TraceInfo
     span_dict: dict[str, LiveSpan] = field(default_factory=dict)
     prompts: list[PromptVersion] = field(default_factory=list)
+    # Tracks the count of each original span name for incremental deduplication.
+    # Maps original_name -> next_index (starting at 1). Only names that appear
+    # more than once get suffixes. Names that have appeared once so far are tracked
+    # with a count of 1 but not yet renamed — they get renamed when a second span
+    # with the same name arrives.
+    _span_name_counts: dict[str, int] = field(default_factory=dict)
+    # Set of span_ids that have already been exported incrementally.
+    _exported_span_ids: set[str] = field(default_factory=set)
 
     def to_mlflow_trace(self) -> Trace:
         trace_data = TraceData()
@@ -35,6 +48,41 @@ class _Trace:
             if span.parent_id is None:
                 return span
         return None
+
+    def deduplicate_span_name(self, span: LiveSpan) -> str | None:
+        """
+        Apply incremental span name deduplication for a single span.
+
+        Returns the first span's span_id if renaming retroactively needed
+        (i.e. when the second span with the same name arrives and the first
+        one needs to be renamed from "name" to "name_1"), or None otherwise.
+        """
+        original_name = span.name
+        count = self._span_name_counts.get(original_name)
+
+        if count is None:
+            # First span with this name — record it, no rename yet.
+            self._span_name_counts[original_name] = 1
+            return None
+        elif count == 1:
+            # Second span with this name — rename both.
+            # The first span needs to be renamed to "name_1".
+            first_span_id = None
+            for s in self.span_dict.values():
+                # Find the first span that still has the original un-suffixed name
+                if s.span_id != span.span_id and s.name == original_name:
+                    s._span._name = f"{original_name}_1"
+                    first_span_id = s.span_id
+                    break
+            # Current span becomes "name_2"
+            span._span._name = f"{original_name}_2"
+            self._span_name_counts[original_name] = 3
+            return first_span_id
+        else:
+            # Third+ span with this name — just append the next index.
+            span._span._name = f"{original_name}_{count}"
+            self._span_name_counts[original_name] = count + 1
+            return None
 
 
 @dataclass
@@ -157,6 +205,53 @@ class InMemoryTraceManager:
         with self.get_trace(trace_id) as trace:
             if trace:
                 trace.info.trace_metadata[key] = value
+
+    def get_span_for_export(
+        self, otel_trace_id: int, span_id: str
+    ) -> tuple[str | None, list["Span"] | None]:
+        """
+        Prepare a span for incremental export. This deduplicates the span name
+        and returns the experiment_id and list of immutable Span objects to export.
+
+        The returned list may contain more than one span if a retroactive rename
+        of a previously-exported span is needed (the first span with a duplicate name).
+
+        Args:
+            otel_trace_id: The OpenTelemetry trace ID.
+            span_id: The span ID of the span to export.
+
+        Returns:
+            A tuple of (experiment_id, spans_to_export). Returns (None, None) if
+            the trace or span is not found.
+        """
+        with self._lock:
+            mlflow_trace_id = self._otel_id_to_mlflow_trace_id.get(otel_trace_id)
+            if mlflow_trace_id is None:
+                return None, None
+            trace = self._traces.get(mlflow_trace_id)
+            if trace is None:
+                return None, None
+
+            span = trace.span_dict.get(span_id)
+            if span is None:
+                return None, None
+
+            experiment_id = trace.info.experiment_id
+
+            # Apply incremental dedup and collect spans to export
+            retroactive_span_id = trace.deduplicate_span_name(span)
+
+            spans_to_export = []
+            # If a previously-exported span was retroactively renamed, re-export it
+            if retroactive_span_id and retroactive_span_id in trace._exported_span_ids:
+                retro_span = trace.span_dict.get(retroactive_span_id)
+                if retro_span:
+                    spans_to_export.append(retro_span.to_immutable_span())
+
+            spans_to_export.append(span.to_immutable_span())
+            trace._exported_span_ids.add(span_id)
+
+            return experiment_id, spans_to_export
 
     def pop_trace(self, otel_trace_id: int) -> ManagerTrace | None:
         """

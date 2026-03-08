@@ -1,4 +1,5 @@
 import logging
+import threading
 from typing import Sequence
 
 from opentelemetry.sdk.trace import ReadableSpan
@@ -16,7 +17,11 @@ from mlflow.tracing.export.async_export_queue import AsyncTraceExportQueue, Task
 from mlflow.tracing.export.utils import try_link_prompts_to_trace
 from mlflow.tracing.fluent import _EVAL_REQUEST_ID_TO_TRACE_ID, _set_last_active_trace_id
 from mlflow.tracing.trace_manager import InMemoryTraceManager
-from mlflow.tracing.utils import add_size_stats_to_trace_metadata, maybe_get_request_id
+from mlflow.tracing.utils import (
+    add_size_stats_to_trace_metadata,
+    encode_span_id,
+    maybe_get_request_id,
+)
 from mlflow.utils.databricks_utils import is_in_databricks_notebook
 from mlflow.utils.uri import is_databricks_uri
 
@@ -38,19 +43,31 @@ class MlflowV3SpanExporter(SpanExporter):
         # Display handler is no-op when running outside of notebooks.
         self._display_handler = get_display_handler()
 
+        # Track whether the store supports log_spans. Starts as True (optimistic)
+        # and is set to False on the first NotImplementedError. Once False, we
+        # stop attempting incremental export to avoid repeated warnings.
+        self._log_spans_supported = True
+        self._log_spans_warning_logged = False
+        self._log_spans_lock = threading.Lock()
+
     def export(self, spans: Sequence[ReadableSpan]):
         """
         Export the spans to the destination.
 
+        Non-root spans are exported incrementally via store.log_spans() as they
+        complete. Root spans trigger full trace export (including all spans) via
+        start_trace + upload_trace_data.
+
         Args:
             spans: A sequence of OpenTelemetry ReadableSpan objects passed from
-                a span processor. Only root spans for each trace should be exported.
+                a span processor.
         """
         for span in spans:
             if span._parent is not None:
-                _logger.debug("Received a non-root span. Skipping export.")
+                self._export_span(span)
                 continue
 
+            # Root span: full trace export (existing behavior)
             manager_trace = InMemoryTraceManager.get_instance().pop_trace(span.context.trace_id)
             if manager_trace is None:
                 _logger.debug(f"Trace for span {span} not found. Skipping export.")
@@ -78,17 +95,65 @@ class MlflowV3SpanExporter(SpanExporter):
             else:
                 self._log_trace(trace, prompts=manager_trace.prompts)
 
+    def _export_span(self, span: ReadableSpan):
+        """
+        Export a non-root span incrementally via store.log_spans().
+
+        Looks up the trace in InMemoryTraceManager (without removing it),
+        applies incremental name deduplication, and calls store.log_spans()
+        with the span grouped by experiment_id.
+        """
+        if not self._log_spans_supported:
+            return
+
+        otel_trace_id = span.context.trace_id
+        span_id = encode_span_id(span.context.span_id)
+
+        manager = InMemoryTraceManager.get_instance()
+        experiment_id, spans_to_export = manager.get_span_for_export(otel_trace_id, span_id)
+
+        if experiment_id is None or spans_to_export is None:
+            _logger.debug(
+                f"Trace for span {span_id} not found in memory. "
+                "The trace may have timed out. Skipping incremental export."
+            )
+            return
+
+        self._log_spans(experiment_id, spans_to_export)
+
+    def _log_spans(self, experiment_id: str, spans):
+        """
+        Log spans to the store via store.log_spans().
+
+        Handles stores that don't implement log_spans() by catching
+        NotImplementedError and disabling future attempts.
+        """
+        try:
+            self._client.store.log_spans(experiment_id, spans)
+        except NotImplementedError:
+            with self._log_spans_lock:
+                if not self._log_spans_warning_logged:
+                    _logger.info(
+                        "The tracking store does not support incremental span export "
+                        "(log_spans). Spans will only be exported when the trace completes."
+                    )
+                    self._log_spans_warning_logged = True
+                self._log_spans_supported = False
+        except Exception as e:
+            _logger.debug(f"Failed to log spans incrementally: {e}")
+
     def _log_trace(self, trace: Trace, prompts: Sequence[PromptVersion]):
         """
         Handles exporting a trace to MLflow using the V3 API and blob storage.
         Steps:
-        1. Create the trace in MLflow
+        1. Create the trace in MLflow (handles the case where log_spans already
+           created the trace by catching the error and proceeding).
         2. Upload the trace data to blob storage using the returned trace info.
         """
         try:
             if trace:
                 add_size_stats_to_trace_metadata(trace)
-                returned_trace_info = self._client.start_trace(trace.info)
+                returned_trace_info = self._start_trace_with_retry(trace.info)
                 self._client._upload_trace_data(returned_trace_info, trace.data)
             else:
                 _logger.warning("No trace or trace info provided, unable to export")
@@ -108,6 +173,28 @@ class MlflowV3SpanExporter(SpanExporter):
             )
         except Exception as e:
             _logger.warning(f"Failed to link prompts to trace: {e}")
+
+    def _start_trace_with_retry(self, trace_info):
+        """
+        Attempt to create the trace in the backend. If incremental span export
+        (log_spans) already created the trace, start_trace may fail. In that case,
+        fall back to using the original trace_info for the subsequent data upload.
+        """
+        try:
+            return self._client.start_trace(trace_info)
+        except Exception:
+            if not self._log_spans_supported:
+                # log_spans never ran, so this is a genuine failure.
+                raise
+            # log_spans may have already created this trace. Log at debug level
+            # and proceed with the data upload using the original trace info.
+            _logger.debug(
+                "start_trace raised an exception for trace %s. This is expected "
+                "if incremental span export (log_spans) already created the trace. "
+                "Proceeding with trace data upload using the original trace info.",
+                trace_info.trace_id,
+            )
+            return trace_info
 
     def _should_enable_async_logging(self):
         if (
